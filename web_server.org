@@ -1,0 +1,872 @@
+---
+title: "Building a Web Server"
+date: 2025-08-21T14:33:04+02:00
+draft: true
+---
+
+** Intro
+Now that you know how to write and debug assembly, it is time to do something real! In this module, you will develop the skills needed to build a web server from scratch, starting with a simple program and progressing to handling multiple HTTP GET and POST requests. Good luck!
+** Challenges
+
+*** Socket
+In this challenge, you’ll begin your journey into networking by creating a socket using the socket syscall. A socket is the basic building block for network communication; it serves as an endpoint for sending and receiving data. When you invoke socket, you provide three key arguments: the domain (for example, AF_INET for IPv4), the type (such as SOCK_STREAM for TCP), and the protocol (usually set to 0 to choose the default). Mastering this syscall is important because it lays the foundation for all subsequent network interactions.
+
+NOTE: Looking through documentation, the arguments of the system calls are listed as names in all capitals. For instance, we may wish to call socket(AF_INET, SOCK_STREAM, 0) but we cannot simply perform mov rdi, AF_INET: AF_INET is simply not a concept at the assembly level. We need to find the integer which corresponds to AF_INET. These numebrs are not even found in the man pages, but these numbers do exist on your machine. Check out the /usr/include directory. All the system's general-use include files for C programming are placed here. (For those who have written C, think of any header fies you've included in your code "#include <stdio.h>". All those Functions and constants are defined somewhere here). Since C is compiled to assembly, these numbers are present somwhere in this directory. Rather than manually searching, you can grep for them.
+
+*** Bind
+After creating a socket, the next step is to assign it a network identity. In this challenge, you will use the bind syscall to connect your socket to a specific IP address and port number. The call requires you to provide the socket file descriptor, a pointer to a struct sockaddr (specifically a struct sockaddr_in for IPv4 that holds fields like the address family, port, and IP address), and the size of that structure. Binding is essential because it ensures your server listens on a known address, making it reachable by clients.
+
+#+BEGIN_SRC asm
+    .intel_syntax noprefix
+    .globl _start
+
+  .section .text
+
+  _start:
+      mov rax, 41          # socket syscall
+      mov rdi, 2           # AF_INET
+      mov rsi, 1           # SOCK_STREAM
+      mov rdx, 0           # Protocol (0 for IP)
+      syscall
+
+      mov rdi, rax         # socket file descriptor
+      lea rsi, [rip + sockaddr_in] # address of sockaddr_in
+      mov rdx, 16          # size of sockaddr_in
+      mov rax, 49          # bind syscall
+      syscall
+
+      mov rax, 60          # exit syscall
+      xor rdi, rdi         # exit code 0
+      syscall
+
+  .section .data
+  sockaddr_in:
+      .word 2              # sin_family = AF_INET
+      .word 0x50000           # sin_port = 0x1234 (example port)
+      .long 0              # sin_addr = INADDR_ANY
+      .space 8             # Padding
+#+END_SRC
+
+Let's see in detail the structure ~sockaddr_in~
+#+BEGIN_EXAMPLE
+  sockaddr_in:
+      .word 2              # sin_family = AF_INET
+      .word 0x5000        # sin_port = 0x1234 (example port)
+      .long 0              # sin_addr = INADDR_ANY
+      .space 8             # Padding
+#+END_EXAMPLE
+- Why the space 8? The bind function expect a 16 bytes structure and
+  - family: 2 bytes
+  - port: 2 bytes
+  - ip_addr: 4 bytes
+  So we need a padding of 8 bytes.
+- The second wierd thing is the port, why *0x5000* ?? Network byte order is a way of storing multi-byte data types (like port numbers and IP addresses) in a consistent format across different systems. It uses big-endian format, meaning the most significant byte is stored first.
+For example, port 80 in hexadecimal is 0x50. In network byte order, for a 16-bit value, it would be represented as 0x5000 (because the most significant byte comes first).
+
+*** Listen
+With your socket bound to an address, you now need to prepare it to accept incoming connections. The listen syscall transforms your socket into a passive one that awaits client connection requests. It requires the socket’s file descriptor and a backlog parameter, which sets the maximum number of queued connections. This step is vital because without marking the socket as listening, your server wouldn’t be able to receive any connection attempts.
+#+BEGIN_SRC asm
+.intel_syntax noprefix
+  .globl _start
+  .section .text
+
+  _start:
+  	mov rax, 41          # socket syscall
+  	mov rdi, 2           # AF_INET
+  	mov rsi, 1           # SOCK_STREAM
+  	mov rdx, 0           # Protocol (0 for IP)
+  	syscall
+
+  	push rax
+  	
+  	mov rdi, rax              # socket file descriptor
+  	lea rsi, [rip + sockaddr_in] # address of sockaddr_in
+  	mov rdx, 16          # size of sockaddr_in
+  	mov rax, 49          # bind syscall
+  	syscall
+  	
+
+  	pop rdi
+  	mov rsi, 0
+  	mov rax, 50          # listen syscall
+  	syscall
+  	
+  	mov rax, 60          # exit syscall
+  	xor rdi, rdi         # exit code 0
+  	syscall
+
+  .section .data
+  sockaddr_in:
+  	.word 2              # sin_family = AF_INET
+  	.word 0x5000        # sin_port = 0x1234 (example port)
+  	.long 0              # sin_addr = INADDR_ANY
+  	.space 8             # Padding
+#+END_SRC
+
+*** Accept
+Once your socket is listening, it’s time to actively accept incoming connections. In this challenge, you will use the accept syscall, which waits for a client to connect. When a connection is established, it returns a new socket file descriptor dedicated to communication with that client and fills in a provided address structure (such as a struct sockaddr_in) with the client’s details. This process is a critical step in transforming your server from a passive listener into an active communicator.
+
+#+BEGIN_SRC asm
+  .intel_syntax noprefix
+  .globl _start
+  .section .text
+
+  _start:
+  	mov rax, 41          # socket syscall
+  	mov rdi, 2           # AF_INET
+  	mov rsi, 1           # SOCK_STREAM
+  	mov rdx, 0           # Protocol (0 for IP)
+  	syscall
+
+  	push rax
+  	
+  	mov rdi, rax              # socket file descriptor
+  	lea rsi, [rip + sockaddr_in] # address of sockaddr_in
+  	mov rdx, 16          # size of sockaddr_in
+  	mov rax, 49          # bind syscall
+  	syscall
+  	
+
+  	pop rdi
+  	push rdi
+  	mov rsi, 0
+  	mov rax, 50          # listen syscall
+  	syscall
+
+  	pop rdi
+  	push rdi
+  	mov rsi, 0
+  	mov rdx, 0
+  	mov rax, 43
+  	syscall
+  	
+  	mov rax, 60          # exit syscall
+  	xor rdi, rdi         # exit code 0
+  	syscall
+
+  .section .data
+  sockaddr_in:
+  	.word 2              # sin_family = AF_INET
+  	.word 0x5000        # sin_port = 0x1234 (example port)
+  	.long 0              # sin_addr = INADDR_ANY
+  	.space 8             # Padding
+#+END_SRC
+
+*** Static Response
+Now that your server can establish connections, it’s time to learn how to send data. In this challenge, your goal is to send a fixed HTTP response (HTTP/1.0 200 OK\r\n\r\n) to any client that connects. You will use the write syscall, which requires a file descriptor, a pointer to a data buffer, and the number of bytes to write. This exercise is important because it teaches you how to format and deliver data over the network.
+
+#+BEGIN_SRC C
+  ssize_t read(int fd, void buf[.count], size_t count);
+  ssize_t write(size_t count, int fd, const void buf[count], size_t count);
+#+END_SRC
+
+#+BEGIN_EXAMPLE
+===== Expected: Parent Process =====
+[ ] execve(<execve_args>) = 0
+[ ] socket(AF_INET, SOCK_STREAM, IPPROTO_IP) = 3
+[ ] bind(3, {sa_family=AF_INET, sin_port=htons(<bind_port>), sin_addr=inet_addr("<bind_address>")}, 16) = 0
+    - Bind to port 80
+    - Bind to address 0.0.0.0
+[ ] listen(3, 0) = 0
+[ ] accept(3, NULL, NULL) = 4
+[ ] read(4, <read_request>, <read_request_count>) = <read_request_result>
+[ ] write(4, "HTTP/1.0 200 OK\r\n\r\n", 19) = 19
+[ ] close(4) = 0
+[ ] exit(0) = ?
+#+END_EXAMPLE
+
+
+#+BEGIN_SRC asm
+  .intel_syntax noprefix
+  .globl _start
+  .section .text
+
+  _start:
+  	mov rax, 41          # socket syscall
+  	mov rdi, 2           # AF_INET
+  	mov rsi, 1           # SOCK_STREAM
+  	mov rdx, 0           # Protocol (0 for IP)
+  	syscall
+
+  	push rax
+  	
+  	mov rdi, rax              # socket file descriptor
+  	lea rsi, [rip + sockaddr_in] # address of sockaddr_in
+  	mov rdx, 16          # size of sockaddr_in
+  	mov rax, 49          # bind syscall
+  	syscall
+  	
+
+  	pop rdi
+  	push rdi
+  	mov rsi, 0
+  	mov rax, 50          # listen syscall
+  	syscall
+
+  	pop rdi
+  	push rdi
+  	mov rsi, 0
+  	mov rdx, 0
+  	mov rax, 43         # accept syscall
+  	syscall
+
+  	mov rdi, rax       # fd returned by accept syscall
+  	mov rsi, rsp
+  	push rdi
+  	mov rdx, 146
+  	mov rax, 0x0
+  	syscall
+
+  	pop rdi
+  	push rdi
+  	lea rsi, [rip+response]
+  	mov rdx, 19
+  	mov rax, 0x1
+  	syscall
+
+  	pop rdi
+  	mov rax, 3
+  	syscall
+
+  	mov rax, 60          # exit syscall
+  	xor rdi, rdi         # exit code 0
+  	syscall
+
+  .section .data
+  sockaddr_in:
+  	.word 2              # sin_family = AF_INET
+  	.word 0x5000        # sin_port = 0x1234 (example port)
+  	.long 0              # sin_addr = INADDR_ANY
+  	.space 8             # Padding
+  response:
+  	.string "HTTP/1.0 200 OK\r\n\r\n"
+#+END_SRC
+
+*** Dynamic Response
+In this challenge, your server evolves to handle dynamic content based on HTTP GET requests. You will first use the read syscall to receive the incoming HTTP request from the client socket. By examining the request line--particularly, in this case, the URL path--you can determine what the client is asking for. Next, use the open syscall to open the requested file and read to read its contents. Send the file contents back to the client using the write syscall. This marks a significant step toward interactivity, as your server begins tailoring its output rather than simply echoing a static message.
+
+#+BEGIN_EXAMPLE
+===== Expected: Parent Process =====
+[ ] execve(<execve_args>) = 0
+[ ] socket(AF_INET, SOCK_STREAM, IPPROTO_IP) = 3
+[ ] bind(3, {sa_family=AF_INET, sin_port=htons(<bind_port>), sin_addr=inet_addr("<bind_address>")}, 16) = 0
+    - Bind to port 80
+    - Bind to address 0.0.0.0
+[ ] listen(3, 0) = 0
+[ ] accept(3, NULL, NULL) = 4
+[ ] read(4, <read_request>, <read_request_count>) = <read_request_result>
+[ ] open("<open_path>", O_RDONLY) = 5
+[ ] read(5, <read_file>, <read_file_count>) = <read_file_result>
+[ ] close(5) = 0
+[ ] write(4, "HTTP/1.0 200 OK\r\n\r\n", 19) = 19
+[ ] write(4, <write_file>, <write_file_count>) = <write_file_result>
+[ ] close(4) = 0
+[ ] exit(0) = ?
+#+END_EXAMPLE
+
+
+#+BEGIN_SRC asm
+  .intel_syntax noprefix
+  .globl _start
+
+  .section .text
+  _start:
+      # Socket syscall
+      mov rdi, 2
+      mov rsi, 1
+      mov rdx, 0
+      mov rax, 0x29
+      syscall
+
+  	push rax
+      # Bind syscall
+      mov rdi, rax
+      lea rsi, [rip+sockaddr]
+      mov rdx, 16
+      mov rax, 0x31
+      syscall
+
+      # Listen syscall
+      pop rdi
+      push rdi
+      mov rsi, 0
+      mov rax, 0x32
+      syscall
+
+      # Accept syscall
+      pop rdi
+      push rdi
+      mov rsi, 0
+      mov rdx, 0
+      mov rax, 0x2b
+      syscall
+
+      # Read syscall
+      mov rdi, rax
+      mov r8, rdi
+      mov rsi, rsp
+      mov rdx, 256
+      mov rax, 0x00
+      syscall
+
+      mov r10, rsp
+
+  Parse_GET:
+      mov al, byte ptr [r10]
+      cmp al, ' '
+      je Done_1
+      add r10, 1
+      jmp Parse_GET
+
+  Done_1:
+      add r10, 1
+      mov r11, r10
+
+  Parse_filename:
+      mov al, byte ptr [r11]
+      cmp al, ' '
+      je Done_2
+      add r11, 1
+      jmp Parse_filename
+
+  Done_2:
+      mov byte ptr [r11], 0
+
+      # Open syscall
+      mov rdi, r10
+      mov rsi, 0
+      mov rdx, 0
+      mov rax, 0x02
+      syscall
+
+      # Read syscall
+      mov rdi, rax
+      mov r9, rdi
+      mov rsi, rsp
+      mov rdx, 256
+      mov rax, 0x00
+      syscall
+
+      mov r12, rax
+
+      # Close syscall
+      mov rdi, r9
+      mov rax, 0x03
+      syscall
+
+      # Write syscall
+      mov rdi, r8
+      lea rsi, [rip+response]
+      mov rdx, 19
+      mov rax, 0x01
+      syscall
+
+      # Write syscall
+      mov rdi, r8
+      mov rsi, rsp
+      mov rdx, r12
+      mov rax, 0x01
+      syscall
+
+      # Close syscall
+      mov rdi, r8
+      mov rax, 0x03
+      syscall
+
+      # Exit syscall
+      mov rdi, 0
+      mov rax, 0x3c    
+      syscall
+
+  .section .data
+  sockaddr:
+      .2byte 2
+      .2byte 0x5000
+      .4byte 0
+      .8byte 0
+
+  response: 
+      .string "HTTP/1.0 200 OK\r\n\r\n"
+#+END_SRC
+
+*** Iterative GET server
+Previously, your server served just one GET request before terminating. Now, you will modify it so that it can handle multiple GET requests sequentially. This involves wrapping the accept-read-write-close sequence in a loop. Each time a client connects, your server will accept the connection, process the GET request, and then cleanly close the client session while remaining active for the next request. This iterative approach is essential for building a persistent server.
+
+#+BEGIN_EXAMPLE
+===== Expected: Parent Process =====
+[ ] execve(<execve_args>) = 0
+[ ] socket(AF_INET, SOCK_STREAM, IPPROTO_IP) = 3
+[ ] bind(3, {sa_family=AF_INET, sin_port=htons(<bind_port>), sin_addr=inet_addr("<bind_address>")}, 16) = 0
+    - Bind to port 80
+    - Bind to address 0.0.0.0
+[ ] listen(3, 0) = 0
+[ ] accept(3, NULL, NULL) = 4
+[ ] read(4, <read_request>, <read_request_count>) = <read_request_result>
+[ ] open("<open_path>", O_RDONLY) = 5
+[ ] read(5, <read_file>, <read_file_count>) = <read_file_result>
+[ ] close(5) = 0
+[ ] write(4, "HTTP/1.0 200 OK\r\n\r\n", 19) = 19
+[ ] write(4, <write_file>, <write_file_count>) = <write_file_result>
+[ ] close(4) = 0
+[ ] accept(3, NULL, NULL) = ?
+#+END_EXAMPLE
+#+BEGIN_SRC asm
+    .intel_syntax noprefix
+    .globl _start
+
+    .section .text
+    _start:
+        # Socket syscall
+        mov rdi, 2
+        mov rsi, 1
+        mov rdx, 0
+        mov rax, 0x29
+        syscall
+
+        push rax
+        # Bind syscall
+        mov rdi, rax
+        lea rsi, [rip+sockaddr]
+        mov rdx, 16
+        mov rax, 0x31
+        syscall
+    	
+        # Listen syscall
+        pop rdi
+        push rdi
+        mov rsi, 0
+        mov rax, 0x32
+        syscall
+  Accept:
+        # Accept syscall
+        mov rdi, 3
+        mov rsi, 0
+        mov rdx, 0
+        mov rax, 0x2b
+        syscall
+
+        # Read syscall
+        mov rdi, rax
+        mov r8, rdi
+        mov rsi, rsp
+        mov rdx, 256
+        mov rax, 0x00
+        syscall
+
+        mov r10, rsp
+
+    Parse_GET:
+        mov al, byte ptr [r10]
+        cmp al, ' '
+        je Done_1
+        add r10, 1
+        jmp Parse_GET
+
+    Done_1:
+        add r10, 1
+        mov r11, r10
+
+    Parse_filename:
+        mov al, byte ptr [r11]
+        cmp al, ' '
+        je Done_2
+        add r11, 1
+        jmp Parse_filename
+
+    Done_2:
+        mov byte ptr [r11], 0
+
+        # Open syscall
+        mov rdi, r10
+        mov rsi, 0
+        mov rdx, 0
+        mov rax, 0x02
+        syscall
+
+        # Read syscall
+        mov rdi, rax
+        mov r9, rdi
+        mov rsi, rsp
+        mov rdx, 256
+        mov rax, 0x00
+        syscall
+
+        mov r12, rax
+
+        # Close syscall
+        mov rdi, r9
+        mov rax, 0x03
+        syscall
+
+        # Write syscall
+        mov rdi, r8
+        lea rsi, [rip+response]
+        mov rdx, 19
+        mov rax, 0x01
+        syscall
+
+        # Write syscall
+        mov rdi, r8
+        mov rsi, rsp
+        mov rdx, r12
+        mov rax, 0x01
+        syscall
+
+        # Close syscall
+        mov rdi, r8
+        mov rax, 0x03
+        syscall
+
+        jmp Accept
+    	
+        # Exit syscall
+        mov rdi, 0
+        mov rax, 0x3c    
+        syscall
+
+    .section .data
+    sockaddr:
+        .2byte 2
+        .2byte 0x5000
+        .4byte 0
+        .8byte 0
+
+    response: 
+        .string "HTTP/1.0 200 OK\r\n\r\n"
+#+END_SRC
+
+*** Concurrent GET Server
+
+To enable your server to handle several clients at once, you will introduce concurrency using the fork syscall. When a client connects, fork creates a child process dedicated to handling that connection. Meanwhile, the parent process immediately returns to accept additional connections. With this design, the child uses read and write to interact with the client, while the parent continues to listen. This concurrent model is a key concept in building scalable, real-world servers.
+
+#+BEGIN_EXAMPLE
+===== Expected: Parent Process =====
+[ ] execve(<execve_args>) = 0
+[ ] socket(AF_INET, SOCK_STREAM, IPPROTO_IP) = 3
+[ ] bind(3, {sa_family=AF_INET, sin_port=htons(<bind_port>), sin_addr=inet_addr("<bind_address>")}, 16) = 0
+    - Bind to port 80
+    - Bind to address 0.0.0.0
+[ ] listen(3, 0) = 0
+[ ] accept(3, NULL, NULL) = 4
+[ ] fork() = <fork_result>
+[ ] close(4) = 0
+[ ] accept(3, NULL, NULL) = ?
+
+===== Expected: Child Process =====
+[ ] close(3) = 0
+[ ] read(4, <read_request>, <read_request_count>) = <read_request_result>
+[ ] open("<open_path>", O_RDONLY) = 3
+[ ] read(3, <read_file>, <read_file_count>) = <read_file_result>
+[ ] close(3) = 0
+[ ] write(4, "HTTP/1.0 200 OK\r\n\r\n", 19) = 19
+[ ] write(4, <write_file>, <write_file_count>) = <write_file_result>
+[ ] exit(0) = ?
+
+#+END_EXAMPLE
+
+#+BEGIN_SRC asm
+.intel_syntax noprefix
+.globl _start
+
+.section .text
+_start:
+    # Socket syscall
+    mov rdi, 2
+    mov rsi, 1
+    mov rdx, 0
+    mov rax, 0x29
+    syscall
+
+    # Bind syscall
+    mov rdi, 3
+    lea rsi, [rip+sockaddr]
+    mov rdx, 16
+    mov rax, 0x31
+    syscall
+
+    # Listen syscall
+    mov rdi, 3
+    mov rsi, 0
+    mov rax, 0x32
+    syscall
+
+    # Accept syscall
+    mov rdi, 3
+    mov rsi, 0
+    mov rdx, 0
+    mov rax, 0x2b
+    syscall
+
+    # Fork syscall
+    mov rax, 0x39
+    syscall
+
+    cmp rax, 0
+    je Child_process
+
+Parent_process:
+    # Close syscall
+    mov rdi, 4		# Close the accepted connection
+    mov rax, 0x03
+    syscall
+
+    # Accept syscall
+    mov rdi, 3
+    mov rsi, 0
+    mov rdx, 0
+    mov rax, 0x2b
+    syscall
+
+Child_process:
+    # Close syscall 
+    mov rdi, 3		# Close the Socket listener
+    mov rax, 0x03
+    syscall
+
+    # Read syscall
+    mov rdi, 4
+    mov rsi, rsp
+    mov rdx, 256
+    mov rax, 0x00
+    syscall
+
+    mov r10, rsp
+
+Parse_GET:
+    mov al, byte ptr [r10]
+    cmp al, ' '
+    je Done_1
+    add r10, 1
+    jmp Parse_GET
+
+Done_1:
+    add r10, 1
+    mov r11, r10
+
+Parse_filename:
+    mov al, byte ptr [r11]
+    cmp al, ' '
+    je Done_2
+    add r11, 1
+    jmp Parse_filename
+
+Done_2:
+    mov byte ptr [r11], 0
+
+    # Open syscall
+    mov rdi, r10
+    mov rsi, 0
+    mov rdx, 0
+    mov rax, 0x02
+    syscall
+
+    # Read syscall
+    mov rdi, 3
+    mov rsi, rsp
+    mov rdx, 256
+    mov rax, 0x00
+    syscall
+
+    mov r12, rax
+
+    # Close syscall
+    mov rdi, 3
+    mov rax, 0x03
+    syscall
+
+    # Write syscall
+    mov rdi, 4
+    lea rsi, [rip+response]
+    mov rdx, 19
+    mov rax, 0x01
+    syscall
+
+    # Write syscall
+    mov rdi, 4
+    mov rsi, rsp
+    mov rdx, r12
+    mov rax, 0x01
+    syscall
+
+    # Close syscall
+    mov rdi, 4
+    mov rax, 0x03
+    syscall
+
+    # Accept syscall
+    mov rdi, 3
+    mov rsi, 0
+    mov rdx, 0
+    mov rax, 0x2b
+    syscall
+
+    # Exit syscall
+    mov rdi, 0
+    mov rax, 0x3c    
+    syscall
+
+.section .data
+sockaddr:
+    .2byte 2
+    .2byte 0x5000
+    .4byte 0
+    .8byte 0
+
+response: 
+    .string "HTTP/1.0 200 OK\r\n\r\n"
+#+END_SRC
+
+*** Concurrent POST Server
+
+#+BEGIN_SRC asm
+.intel_syntax noprefix
+.globl _start
+
+.section .text
+_start:
+    # Socket syscall
+    mov rdi, 2
+    mov rsi, 1
+    mov rdx, 0
+    mov rax, 0x29
+    syscall
+
+    # Bind syscall
+    mov rdi, 3
+    lea rsi, [rip+sockaddr]
+    mov rdx, 16
+    mov rax, 0x31
+    syscall
+
+    # Listen syscall
+    mov rdi, 3
+    mov rsi, 0
+    mov rax, 0x32
+    syscall
+
+    # Accept syscall
+    mov rdi, 3
+    mov rsi, 0
+    mov rdx, 0
+    mov rax, 0x2b
+    syscall
+
+    # Fork syscall
+    mov rax, 0x39
+    syscall
+
+    cmp rax, 0
+    je Child_process
+
+Parent_process:
+    # Close syscall
+    mov rdi, 4		# Close the accepted connection
+    mov rax, 0x03
+    syscall
+
+    # Accept syscall
+    mov rdi, 3
+    mov rsi, 0
+    mov rdx, 0
+    mov rax, 0x2b
+    syscall
+
+Child_process:
+    # Close syscall 
+    mov rdi, 3		# Close the Socket listener
+    mov rax, 0x03
+    syscall
+
+    # Read syscall
+    mov rdi, 4
+    mov rsi, rsp
+    mov rdx, 256
+    mov rax, 0x00
+    syscall
+
+    mov r10, rsp
+
+Parse_GET:
+    mov al, byte ptr [r10]
+    cmp al, ' '
+    je Done_1
+    add r10, 1
+    jmp Parse_GET
+
+Done_1:
+    add r10, 1
+    mov r11, r10
+
+Parse_filename:
+    mov al, byte ptr [r11]
+    cmp al, ' '
+    je Done_2
+    add r11, 1
+    jmp Parse_filename
+
+Done_2:
+    mov byte ptr [r11], 0
+
+    # Open syscall
+    mov rdi, r10
+    mov rsi, 65
+    mov rdx, 511
+    mov rax, 0x02
+    syscall
+
+    # Read syscall
+    mov rdi, 3
+    mov rsi, rsp
+    mov rdx, 256
+    mov rax, 0x00
+    syscall
+
+    mov r12, rax
+
+    # Close syscall
+    mov rdi, 3
+    mov rax, 0x03
+    syscall
+
+    # Write syscall
+    mov rdi, 4
+    lea rsi, [rip+response]
+    mov rdx, 19
+    mov rax, 0x01
+    syscall
+
+    # Write syscall
+    mov rdi, 4
+    mov rsi, rsp
+    mov rdx, r12
+    mov rax, 0x01
+    syscall
+
+    # Close syscall
+    mov rdi, 4
+    mov rax, 0x03
+    syscall
+
+    # Accept syscall
+    mov rdi, 3
+    mov rsi, 0
+    mov rdx, 0
+    mov rax, 0x2b
+    syscall
+
+    # Exit syscall
+    mov rdi, 0
+    mov rax, 0x3c    
+    syscall
+
+.section .data
+sockaddr:
+    .2byte 2
+    .2byte 0x5000
+    .4byte 0
+    .8byte 0
+
+response: 
+    .string "HTTP/1.0 200 OK\r\n\r\n"
+#+END_SRC
+
